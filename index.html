@@ -1466,6 +1466,7 @@ function snowHTML(data, loc) {
   return '<section class="card">' +
     '<h2 style="margin:0 0 6px">Snow base: ' + escapeHtml(loc.name) + '</h2>' +
     '<div style="display:inline-block;margin:0 0 8px;padding:3px 9px;border-radius:999px;background:rgba(255,209,102,0.15);color:#ffd166;font-size:0.78rem">Modelled depth, excludes snowmaking &middot; <a href="https://www.les3vallees.com/en/live/weather/meribel" target="_blank" rel="noopener" style="color:#ffd166">M&eacute;ribel resort report</a></div>' +
+    '<div id="snowObs"></div>' +
     '<div style="color:var(--muted);font-size:0.85rem;margin-bottom:10px">Elevation: <select id="snowElevPick" style="background:rgba(255,255,255,0.1);color:var(--text);border:1px solid var(--stroke);border-radius:8px;padding:4px 6px">' + opts + '</select></div>' +
     '<div style="font-size:2.2rem;font-weight:700">' + cmTxt(today.depth) + '</div>' +
     '<div style="margin:4px 0 12px">Normal for ' + dayLabel(today.date) + ': <b>' + cmTxt(today.med) + '</b>' +
@@ -1484,11 +1485,72 @@ function paintSnow(html, loc) {
   const root = document.getElementById("viewSnow");
   if (!root) return;
   root.innerHTML = html;
+  fillSnowObs(loc);
   const sel = document.getElementById("snowElevPick");
   if (sel) sel.addEventListener("change", () => {
     snowElev[loc.id] = parseInt(sel.value, 10) || 0;
     ensureSnow(loc);
   });
+}
+
+/* ===== Measured snow depth: Météo-France nivo-meteorological stations (Licence Ouverte 2.0) ===== */
+const NIVO_URL = "https://meteofrance.s3.sbg.io.cloud.ovh.net/data/OBS/NIVOSE/nivo_" + new Date().getFullYear() + ".csv.gz";
+let nivoCache = null;
+function csvLine(l) { return l.split(";"); }
+async function loadNivo() {
+  if (nivoCache && Date.now() - nivoCache.at < 3600000) return nivoCache.posts;
+  const r = await fetch(NIVO_URL);
+  if (!r.ok) throw new Error("nivo " + r.status);
+  const ds = r.body.pipeThrough(new DecompressionStream("gzip"));
+  const text = await new Response(ds).text();
+  const lines = text.split("\n");
+  const h = csvLine(lines[0]);
+  const ix = n => h.indexOf(n);
+  const iLat = ix("lat"), iLon = ix("lon"), iAlt = ix("Altitude"), iName = ix("name"), iT = ix("validity_time"), iH = ix("ht_neige");
+  const posts = {};
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i]) continue;
+    const c = csvLine(lines[i]);
+    const v = parseFloat(c[iH]);
+    if (!isFinite(v)) continue;
+    const t = c[iT];
+    const p = posts[c[iName]];
+    if (!p || t > p.t) posts[c[iName]] = { name: c[iName], lat: parseFloat(c[iLat]), lon: parseFloat(c[iLon]), alt: parseFloat(c[iAlt]), t: t, cm: v * 100 };
+  }
+  const arr = Object.keys(posts).map(k => posts[k]);
+  nivoCache = { at: Date.now(), posts: arr };
+  return arr;
+}
+function kmBetween(a, b, c, d) {
+  const R = 6371, rad = Math.PI / 180;
+  const x = (c - a) * rad, y = (d - b) * rad;
+  const q = Math.sin(x / 2) ** 2 + Math.cos(a * rad) * Math.cos(c * rad) * Math.sin(y / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(q));
+}
+async function fillSnowObs(loc) {
+  const el = document.getElementById("snowObs");
+  if (!el) return;
+  try {
+    const posts = await loadNivo();
+    const near = posts.map(p => Object.assign({ km: kmBetween(loc.latitude, loc.longitude, p.lat, p.lon) }, p))
+      .filter(p => p.km <= 15 && Date.now() - new Date(p.t).getTime() < 21 * 86400000)
+      .sort((a, b) => a.km - b.km).slice(0, 2);
+    const cur = document.getElementById("snowObs");
+    if (!cur || !near.length) { if (cur) cur.innerHTML = ""; return; }
+    const rows = near.map(p => {
+      const ageH = (Date.now() - new Date(p.t).getTime()) / 3600000;
+      const age = ageH < 36 ? "today/yesterday" : Math.round(ageH / 24) + " days ago";
+      const flag = ageH > 7 * 24 ? ' <b style="color:#ff8a8a">(stale, ignore)</b>' : ageH > 3 * 24 ? ' <b style="color:#ffb454">(old report)</b>' : "";
+      const when = new Date(p.t).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC";
+      return '<div style="margin-top:6px"><span style="font-size:1.5rem;font-weight:700">' + Math.round(p.cm) + ' cm</span> measured at <b>' + escapeHtml(p.name) + '</b> (' + Math.round(p.alt) + ' m, ' + p.km.toFixed(1) + ' km away)<br><span style="color:var(--muted);font-size:0.8rem">Observed ' + when + ', ' + age + flag + '</span></div>';
+    }).join("");
+    cur.innerHTML = '<div style="margin:0 0 12px;padding:10px 12px;border-radius:12px;border:1px solid rgba(126,200,255,0.4);background:rgba(126,200,255,0.08)">' +
+      '<div style="font-size:0.78rem;color:#7ec8ff;text-transform:uppercase;letter-spacing:0.04em">Measured on the ground</div>' + rows +
+      '<div style="color:var(--muted);font-size:0.75rem;margin-top:8px">Natural snow depth at the nearest Météo-France snow station, read about once a day. It is not a piste base and may not include grooming or snowmaking on the slopes. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0). Resort piste reports: <a href="https://www.meribel.net/informations-pratiques/ouverture-plan-pistes-3-vallees/" target="_blank" rel="noopener">M&eacute;ribel</a>.</div></div>';
+  } catch (e) {
+    const cur = document.getElementById("snowObs");
+    if (cur) cur.innerHTML = "";
+  }
 }
 async function ensureSnow(loc) {
   const root = document.getElementById("viewSnow");
@@ -2019,7 +2081,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "5 Dec 2026, 16:15 GMT";
+const APP_BUILD = "5 Dec 2026, 17:20 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
