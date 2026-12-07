@@ -1414,11 +1414,12 @@ function dayLabel(t) {
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
 }
 
-function snowChartSVG(rows) {
+function snowChartSVG(rows, dots) {
   const W = 640, H = 240, L = 40, R = 10, T = 12, B = 34;
   const n = rows.length;
   let max = 10;
   rows.forEach(r => { max = Math.max(max, r.depth || 0, r.hi || 0); });
+  (dots || []).forEach(d => { max = Math.max(max, d.cm || 0); });
   max = Math.ceil(max / 20) * 20;
   const x = i => L + (W - L - R) * (n === 1 ? 0.5 : i / (n - 1));
   const y = v => T + (H - T - B) * (1 - v / max);
@@ -1442,11 +1443,19 @@ function snowChartSVG(rows) {
       '<text x="' + x(i) + '" y="' + (H - B + 28) + '" fill="#ffb454" font-size="11" text-anchor="middle">today</text>';
     if (i % 3 === 0 && !r.isToday) g += '<text x="' + x(i) + '" y="' + (H - B + 14) + '" fill="#9fb0cc" font-size="10" text-anchor="middle">' + parseInt(r.date.slice(8), 10) + '/' + parseInt(r.date.slice(5, 7), 10) + '</text>';
   });
+  (dots || []).forEach(d => {
+    const i = rows.findIndex(r => r.date === d.date);
+    if (i < 0) return;
+    g += '<circle cx="' + x(i) + '" cy="' + y(d.cm) + '" r="5" fill="' + d.color + '" stroke="#0b1220" stroke-width="1.5"/>';
+    if (d.label) g += '<text x="' + Math.min(x(i), W - R - 14) + '" y="' + (y(d.cm) - 9) + '" fill="' + d.color + '" font-size="11" font-weight="700" text-anchor="middle">' + Math.round(d.cm) + '</text>';
+  });
   return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" role="img" aria-label="Snow base chart">' + g + '</svg>';
 }
 
+let snowRowsNow = null;
 function snowHTML(data, loc) {
   const rows = data.rows;
+  snowRowsNow = rows;
   const today = rows.filter(r => r.isToday)[0] || rows[rows.length - 1];
   const ratio = today.med ? today.depth / today.med : null;
   const diff = today.med != null ? today.depth - today.med : null;
@@ -1468,12 +1477,13 @@ function snowHTML(data, loc) {
     '<div style="display:inline-block;margin:0 0 8px;padding:3px 9px;border-radius:999px;background:rgba(255,209,102,0.15);color:#ffd166;font-size:0.78rem">Modelled depth, excludes snowmaking &middot; <a href="https://www.les3vallees.com/en/live/weather/meribel" target="_blank" rel="noopener" style="color:#ffd166">M&eacute;ribel resort report</a></div>' +
     '<div id="snowObs"></div>' +
     '<div style="color:var(--muted);font-size:0.85rem;margin-bottom:10px">Elevation: <select id="snowElevPick" style="background:rgba(255,255,255,0.1);color:var(--text);border:1px solid var(--stroke);border-radius:8px;padding:4px 6px">' + opts + '</select></div>' +
-    '<div style="font-size:2.2rem;font-weight:700">' + cmTxt(today.depth) + '</div>' +
+    '<div id="snowModel"><div style="font-size:0.78rem;color:#ffd166;text-transform:uppercase;letter-spacing:0.04em">Modelled, no snowmaking</div><div id="snowModelNum" style="font-size:2.2rem;font-weight:700">' + cmTxt(today.depth) + '</div></div>' +
     '<div style="margin:4px 0 12px">Normal for ' + dayLabel(today.date) + ': <b>' + cmTxt(today.med) + '</b>' +
       (verdict ? ' &middot; <b>' + verdict + '</b>' + (ratio != null ? ' (' + Math.round(ratio * 100) + '% of normal)' : "") : "") + '</div>' +
     '<div style="margin-bottom:12px">New snow forecast: <b>' + Math.round(next7) + ' cm</b> in the next 7 days, <b>' + Math.round(all) + ' cm</b> by ' + dayLabel(end.date) + '. Forecast base on ' + dayLabel(end.date) + ': <b>' + cmTxt(end.depth) + '</b> (normal ' + cmTxt(end.med) + ').</div>' +
-    snowChartSVG(rows) +
-    '<div style="color:var(--muted);font-size:0.78rem;margin:6px 0 12px"><span style="color:#7ec8ff">&#9632;</span> snow base (past week and forecast) &nbsp; <span style="color:#9fb0cc">- - -</span> normal (median of last ' + data.years + ' years) &nbsp; <span style="color:#9fb0cc">&#9617;</span> typical range (middle half of years)</div>' +
+    '<div id="snowChart">' + snowChartSVG(rows, []) + '</div>' +
+    '<div id="snowDotLegend" style="color:var(--muted);font-size:0.78rem;margin:6px 0 0"></div>' +
+    '<div style="color:var(--muted);font-size:0.78rem;margin:6px 0 12px"><span style="color:#7ec8ff">&#9632;</span> modelled snow base, no snowmaking (past week and forecast) &nbsp; <span style="color:#9fb0cc">- - -</span> normal (median of last ' + data.years + ' years) &nbsp; <span style="color:#9fb0cc">&#9617;</span> typical range (middle half of years)</div>' +
     '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.85rem;white-space:nowrap"><thead><tr style="text-align:left;color:var(--muted)"><th>Day</th><th>Base</th><th>Normal</th><th>vs normal</th><th>New snow</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
     '<div style="color:var(--muted);font-size:0.75rem;margin-top:12px">Snow base is modelled depth at midday, not a resort measurement, and it excludes snowmaking, so resorts with big snowmaking networks (Mottaret, for example) can have far more snow on the piste than shown here. Normal comes from ERA5-Land reanalysis for the same dates in each of the last ' + data.years + ' years, a different dataset from the forecast, so treat the comparison as a guide. Resort-reported depths on piste can differ a lot: see the <a href="https://www.les3vallees.com/en/live/weather/meribel" target="_blank" rel="noopener">official M&eacute;ribel snow report</a>. Pick the elevation you will ski at; the model grid cell is about 9 km wide.</div>' +
     '</section>';
@@ -1514,8 +1524,11 @@ async function loadNivo() {
     const v = parseFloat(c[iH]);
     if (!isFinite(v)) continue;
     const t = c[iT];
-    const p = posts[c[iName]];
-    if (!p || t > p.t) posts[c[iName]] = { name: c[iName], lat: parseFloat(c[iLat]), lon: parseFloat(c[iLon]), alt: parseFloat(c[iAlt]), t: t, cm: v * 100 };
+    let p = posts[c[iName]];
+    if (!p) p = posts[c[iName]] = { name: c[iName], lat: parseFloat(c[iLat]), lon: parseFloat(c[iLon]), alt: parseFloat(c[iAlt]), t: "", cm: 0, hist: {} };
+    const dk = t.slice(0, 10);
+    if (!p.hist[dk] || t > p.hist[dk].t) p.hist[dk] = { t: t, cm: v * 100 };
+    if (t > p.t) { p.t = t; p.cm = v * 100; }
   }
   const arr = Object.keys(posts).map(k => posts[k]);
   nivoCache = { at: Date.now(), posts: arr };
@@ -1537,16 +1550,37 @@ async function fillSnowObs(loc) {
       .sort((a, b) => a.km - b.km).slice(0, 2);
     const cur = document.getElementById("snowObs");
     if (!cur || !near.length) { if (cur) cur.innerHTML = ""; return; }
-    const rows = near.map(p => {
+    const rows = near.map((p, k) => {
       const ageH = (Date.now() - new Date(p.t).getTime()) / 3600000;
       const age = ageH < 36 ? "today/yesterday" : Math.round(ageH / 24) + " days ago";
       const flag = ageH > 7 * 24 ? ' <b style="color:#ff8a8a">(stale, ignore)</b>' : ageH > 3 * 24 ? ' <b style="color:#ffb454">(old report)</b>' : "";
       const when = new Date(p.t).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC";
-      return '<div style="margin-top:6px"><span style="font-size:1.5rem;font-weight:700">' + Math.round(p.cm) + ' cm</span> measured at <b>' + escapeHtml(p.name) + '</b> (' + Math.round(p.alt) + ' m, ' + p.km.toFixed(1) + ' km away)<br><span style="color:var(--muted);font-size:0.8rem">Observed ' + when + ', ' + age + flag + '</span></div>';
+      const col = k === 0 ? "#ffffff" : "#ffd166";
+      const big = k === 0 ? "2.6rem" : "1.3rem";
+      return '<div style="margin-top:' + (k === 0 ? 4 : 8) + 'px"><span style="font-size:' + big + ';font-weight:700;color:' + col + '">' + Math.round(p.cm) + ' cm</span> measured at <b>' + escapeHtml(p.name) + '</b> (' + Math.round(p.alt) + ' m, ' + p.km.toFixed(1) + ' km away)<br><span style="color:var(--muted);font-size:0.8rem">Observed ' + when + ', ' + age + flag + '</span></div>';
     }).join("");
     cur.innerHTML = '<div style="margin:0 0 12px;padding:10px 12px;border-radius:12px;border:1px solid rgba(126,200,255,0.4);background:rgba(126,200,255,0.08)">' +
       '<div style="font-size:0.78rem;color:#7ec8ff;text-transform:uppercase;letter-spacing:0.04em">Measured on the ground</div>' + rows +
-      '<div style="color:var(--muted);font-size:0.75rem;margin-top:8px">Natural snow depth at the nearest Météo-France snow station, read about once a day. It is not a piste base and may not include grooming or snowmaking on the slopes. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0). Resort piste reports: <a href="https://www.meribel.net/informations-pratiques/ouverture-plan-pistes-3-vallees/" target="_blank" rel="noopener">M&eacute;ribel</a>.</div></div>';
+      '<div style="color:var(--muted);font-size:0.75rem;margin-top:8px">Natural snow depth at the nearest M\u00e9t\u00e9o-France snow station, read about once a day. It is not a piste base and may not include grooming or snowmaking on the slopes. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0). Resort piste reports: <a href="https://www.meribel.net/informations-pratiques/ouverture-plan-pistes-3-vallees/" target="_blank" rel="noopener">M&eacute;ribel</a>.</div></div>';
+    // shrink the modelled figure now that a measured one is the headline
+    const mn = document.getElementById("snowModelNum");
+    if (mn) { mn.style.fontSize = "1.3rem"; mn.style.color = "#ffd166"; }
+    // plot station readings as dots on the chart
+    if (snowRowsNow) {
+      const cols = ["#ffffff", "#ffd166"];
+      const dots = [];
+      near.forEach((p, k) => {
+        const days = Object.keys(p.hist).sort();
+        days.forEach((dk, n) => {
+          if (Date.now() - new Date(p.hist[dk].t).getTime() > 21 * 86400000) return;
+          dots.push({ date: dk, cm: p.hist[dk].cm, color: cols[k], label: n === days.length - 1 || k === 0 });
+        });
+      });
+      const ch = document.getElementById("snowChart");
+      if (ch) ch.innerHTML = snowChartSVG(snowRowsNow, dots);
+      const lg = document.getElementById("snowDotLegend");
+      if (lg) lg.innerHTML = near.map((p, k) => '<span style="color:' + cols[k] + '">&#9679;</span> measured, ' + escapeHtml(p.name) + ' (' + Math.round(p.alt) + ' m) &nbsp;').join("") + '<br>Dots are daily station readings in cm, with the date on the axis.';
+    }
   } catch (e) {
     const cur = document.getElementById("snowObs");
     if (cur) cur.innerHTML = "";
@@ -2081,7 +2115,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "5 Dec 2026, 17:20 GMT";
+const APP_BUILD = "7 Dec 2026, 17:45 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
