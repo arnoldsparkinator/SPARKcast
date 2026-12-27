@@ -480,6 +480,26 @@
   .secthead { font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: #cfe0ff; font-weight: 700; margin: 16px 0 6px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip2 { background: rgba(255,180,84,0.14); border: 1px solid rgba(255,180,84,0.45); color: #ffd7a3; border-radius: 999px; padding: 5px 9px; font-size: 0.75rem; }
+  /* ---- Sun & fog: hour-by-hour daylight strip ---- */
+  .sfday { padding: 9px 0 8px; border-top: 1px solid rgba(255,255,255,0.08); }
+  .sfday.first { border-top: 0; padding-top: 0; }
+  .sftop { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+  .sfname { font-weight: 700; font-size: 0.92rem; }
+  .sfname small { font-weight: 600; color: var(--muted); font-size: 0.68rem; margin-left: 6px; }
+  .sfnums { display: flex; align-items: baseline; gap: 12px; }
+  .sfnum { font-size: 1.45rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .sfnum small { font-size: 0.66rem; font-weight: 700; color: var(--muted); margin-left: 2px; }
+  .sfstrip { display: flex; gap: 2px; }
+  .sfcell { flex: 1 1 0; min-width: 0; position: relative; display: flex; flex-direction: column; gap: 3px; }
+  .sfbar { height: 24px; border-radius: 3px; background: rgba(255,255,255,0.09); overflow: hidden; position: relative; }
+  .sfbar .fill { position: absolute; left: 0; right: 0; bottom: 0; background: #ffd166; }
+  .sfcell.fog .sfbar { background: #d7dfec; }
+  .sfcell.haze .sfbar { background: rgba(143,163,191,0.8); }
+  .sfcell .hr { font-size: 0.56rem; color: var(--muted); text-align: center; }
+  .sfcell.now::after { content: ""; position: absolute; left: -1px; top: -4px; height: 28px; width: 2px; border-radius: 1px; background: #fff; opacity: 0.8; }
+  .sflegend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 0.66rem; color: var(--muted); margin-top: 7px; }
+  .sflegend span { display: inline-flex; align-items: center; gap: 4px; }
+  .sflegend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
   .snowtoday td { background: rgba(255,180,84,0.10); }
   .snowmore { margin-top: 12px; }
   .snowmore summary { cursor: pointer; color: var(--accent); font-size: 0.8rem; }
@@ -1416,7 +1436,8 @@ async function loadSnow(loc) {
   f.searchParams.set("latitude", loc.latitude);
   f.searchParams.set("longitude", loc.longitude);
   if (elev) f.searchParams.set("elevation", elev);
-  f.searchParams.set("hourly", "visibility");
+  f.searchParams.set("hourly", "visibility,sunshine_duration");
+  f.searchParams.set("current", "temperature_2m");
   f.searchParams.set("daily", "sunshine_duration,sunrise,sunset");
   f.searchParams.set("past_days", "7");
   f.searchParams.set("forecast_days", "15");
@@ -1451,19 +1472,37 @@ async function loadSnow(loc) {
       if (sr && ss) light[t] = { sr: dayMins(sr), ss: dayMins(ss) };
     });
   }
-  const vis = {};
-  if (fc.hourly.visibility) {
+  // Fog, haze and sunshine over daylight only (sunrise to sunset), hour by hour.
+  const vis = {};      // date -> { hrs (fog), haze, sunH, min, at, sr, ss }
+  const sunfog = {};   // date -> { cells, sunH, fogH, hazeH, sr, ss } for the three-day strip
+  if (fc.hourly.time) {
+    const byDay = {};
     fc.hourly.time.forEach((t, i) => {
-      const v = fc.hourly.visibility[i];
-      const m = dayMins(t);
       const d = t.slice(0, 10);
+      (byDay[d] || (byDay[d] = {}))[dayMins(t)] = {
+        vis: fc.hourly.visibility ? fc.hourly.visibility[i] : null,
+        sun: fc.hourly.sunshine_duration ? fc.hourly.sunshine_duration[i] : null
+      };
+    });
+    Object.keys(byDay).forEach(d => {
       const dl = light[d];
-      if (v == null || !dl) return;
-      if (m < 480 || m > 960) return;
-      if (m < dl.sr || m >= dl.ss) return;
-      const e = vis[d] || (vis[d] = { hrs: 0, min: null, at: null, sr: dl.sr, ss: dl.ss });
-      if (v < 1000) e.hrs++;
-      if (e.min == null || v < e.min) { e.min = v; e.at = t.slice(11, 16); }
+      if (!dl) return;
+      const e = vis[d] = { hrs: 0, haze: 0, sunH: 0, sunN: 0, min: null, at: null, sr: dl.sr, ss: dl.ss };
+      const cells = [];
+      for (let h = Math.floor(dl.sr / 60); h < Math.ceil(dl.ss / 60); h++) {
+        const m = h * 60, o = byDay[d][m] || {};
+        const ov = Math.max(0, Math.min(m + 60, dl.ss) - Math.max(m, dl.sr)) / 60;   // daylight share of this hour
+        const sun = o.sun == null ? null : Math.min(ov, o.sun / 3600);
+        if (sun != null) { e.sunH += sun; e.sunN++; }
+        let kind = "cloud";
+        if (o.vis != null) {
+          if (o.vis < 1000) { kind = "fog"; e.hrs += ov; }
+          else if (o.vis < 2000) { kind = "haze"; e.haze += ov; }
+          if (e.min == null || o.vis < e.min) { e.min = o.vis; e.at = pad2(h) + ":00"; }
+        }
+        cells.push({ h: h, sun: sun, kind: kind });
+      }
+      sunfog[d] = { cells: cells, sunH: e.sunH, fogH: e.hrs, hazeH: e.haze, sr: dl.sr, ss: dl.ss };
     });
   }
   const days = Object.keys(depth).sort();
@@ -1516,15 +1555,17 @@ async function loadSnow(loc) {
       if (j && j.hourly) recent = dailyNoon(j.hourly.time, j.hourly.snow_depth);
     }
   } catch (e) { recent = {}; }
+  const nowMin = fc.current && fc.current.time ? dayMins(fc.current.time) : null;
   const rows = days.map(t => {
     const h = hist[t.slice(5)] || [];
     return {
-      date: t, depth: depth[t], fall: fall[t] == null ? null : fall[t], sun: sun[t] == null ? null : sun[t], vis: vis[t] || null,
+      date: t, depth: depth[t], fall: fall[t] == null ? null : fall[t],
+      sun: vis[t] && vis[t].sunN ? vis[t].sunH : (sun[t] == null ? null : sun[t]), vis: vis[t] || null,
       med: quantile(h, 0.5), lo: quantile(h, 0.25), hi: quantile(h, 0.75),
       isPast: t < todayStr, isToday: t === todayStr,
     };
   });
-  return { at: Date.now(), rows, years, yearsMissing, gridElev: fc.elevation, todayStr, recent };
+  return { at: Date.now(), rows, years, yearsMissing, gridElev: fc.elevation, todayStr, recent, sunfog, nowMin };
 }
 
 function resortLinks(name) {
@@ -1602,6 +1643,39 @@ function snowChartSVG(rows, dots, rea) {
   return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" role="img" aria-label="Snow base chart">' + g + '</svg>';
 }
 
+function hrsNum(v) {
+  if (v == null) return "\u2013";
+  if (v < 0.05) return "0";
+  return v < 10 ? (Math.round(v * 10) / 10).toFixed(1) : String(Math.round(v));
+}
+function daylightTxt(mins) {
+  const h = Math.floor(mins / 60), m = Math.round(mins % 60);
+  return h + "h" + (m ? " " + m + "m" : "");
+}
+function sfDayHTML(label, sfd, first, nowMin) {
+  if (!sfd || !sfd.cells.length) {
+    return '<div class="sfday' + (first ? ' first' : '') + '"><div class="sftop"><span class="sfname">' + label +
+      '</span><span class="sfnums"><span class="sfnum" style="color:var(--muted)">n/a</span></span></div></div>';
+  }
+  const fogCol = sfd.fogH >= 3 ? "#ff8a8a" : sfd.fogH >= 1 ? "#ffb454" : "#b9c6dd";
+  const cells = sfd.cells.map(c => {
+    const now = first && nowMin != null && nowMin >= c.h * 60 && nowMin < c.h * 60 + 60;
+    const fill = c.sun ? '<i class="fill" style="height:' + Math.max(2, Math.round(c.sun * 100)) + '%"></i>' : '';
+    return '<div class="sfcell ' + c.kind + (now ? ' now' : '') + '">' +
+      '<div class="sfbar">' + fill + '</div>' +
+      '<div class="hr">' + (c.h % 2 === 0 ? pad2(c.h) : '') + '</div></div>';
+  }).join('');
+  return '<div class="sfday' + (first ? ' first' : '') + '">' +
+    '<div class="sftop">' +
+      '<span class="sfname">' + label + '<small>' + daylightTxt(sfd.ss - sfd.sr) + ' daylight</small></span>' +
+      '<span class="sfnums">' +
+        '<span class="sfnum" style="color:#ffd166">' + hrsNum(sfd.sunH) + '<small>h sun</small></span>' +
+        '<span class="sfnum" style="color:' + fogCol + '">' + hrsNum(sfd.fogH) + '<small>h fog</small></span>' +
+      '</span>' +
+    '</div>' +
+    '<div class="sfstrip">' + cells + '</div>' +
+  '</div>';
+}
 function sunTxt(v) {
   if (v == null) return "n/a";
   if (v < 0.05) return "0 h";
@@ -1697,16 +1771,18 @@ function snowHTML(data, loc) {
   const pct = reaRatio == null ? null : Math.round(reaRatio * 100);
   const fillW = pct == null ? 0 : Math.max(3, Math.min(100, pct / 1.5));
   const links = resortLinks(loc.name);
-  const poorAhead = rows.filter(r => !r.isPast && r.vis && r.vis.hrs >= 2).slice(0, 5);
-  const poorOdd = rows.filter(r => !r.isPast && r.vis && r.vis.hrs === 1).length;
-  const poorPast = rows.filter(r => r.isPast && r.vis && r.vis.hrs >= 2);
+  const sfDays = [today].concat(fut.slice(0, 2));
+  const sfBlock = sfDays.map((r, i) =>
+    sfDayHTML(i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : dayLabel(r.date), data.sunfog ? data.sunfog[r.date] : null, i === 0, data.nowMin)
+  ).join('');
   const medNote = data.years < SNOW_YEARS
     ? 'median of ' + data.years + ' of ' + SNOW_YEARS + ' years'
     : 'median of ' + data.years + ' years';
   const trs = rows.map(r => {
     const isT = r.isToday;
-    const visTxt = r.vis == null ? '<span style="color:var(--muted)">&middot;</span>'
-      : (r.vis.hrs ? '<b style="color:' + (r.vis.hrs >= 2 ? "#ffb454" : "#eef3ff") + '">' + r.vis.hrs + '</b>' : '<span style="color:var(--muted)">0</span>');
+    const fogH = r.vis == null ? null : Math.round(r.vis.hrs);
+    const visTxt = fogH == null ? '<span style="color:var(--muted)">&middot;</span>'
+      : (fogH ? '<b style="color:' + (fogH >= 2 ? "#ffb454" : "#eef3ff") + '">' + fogH + '</b>' : '<span style="color:var(--muted)">0</span>');
     const fallTxt = r.fall == null ? '<span style="color:var(--muted)">&middot;</span>'
       : (r.fall >= 0.5 ? '<b style="color:#bfe0ff">' + Math.round(r.fall) + '</b>' : '<span style="color:var(--muted)">&middot;</span>');
     return '<tr' + (isT ? ' class="snowtoday"' : '') + '>' +
@@ -1749,32 +1825,22 @@ function snowHTML(data, loc) {
       '<span><i style="background:rgba(159,176,204,0.5)"></i>typical range</span>' +
     '</div>' +
     '<div id="snowDotLegend" class="legend"></div>' +
-    '<div class="secthead">&#9728;&#65039; Sunshine</div>' +
-    '<div class="tval" style="font-size:1.6rem;margin:0 0 1px">' + sunTxt(today.sun) + '<small> today</small></div>' +
-    '<div class="tsub" style="margin:0 0 6px">' + (sunPastKnown ? Math.round(sunPast) + ' h last 7 days &middot; ' : '') + Math.round(sunNext) + ' h next 7 days</div>' +
-    '<div>' + sunChartSVG(rows) + '</div>' +
-    '<div class="legend">' +
-      '<span><i style="background:#c8a44a"></i>past</span>' +
-      '<span><i style="background:#ffb454"></i>today</span>' +
-      '<span><i style="background:#ffd166"></i>forecast</span>' +
-      '<span>hours a day</span>' +
+    '<div class="secthead">&#9728;&#65039; Sun &amp; fog &middot; daylight</div>' +
+    sfBlock +
+    '<div class="sflegend">' +
+      '<span><i style="background:#ffd166"></i>sun</span>' +
+      '<span><i style="background:#d7dfec"></i>fog under 1 km</span>' +
+      '<span><i style="background:rgba(143,163,191,0.8)"></i>haze under 2 km</span>' +
     '</div>' +
-    '<div class="secthead">&#9729;&#65039; Fog risk</div>' +
-    (poorAhead.length
-      ? '<div class="chips">' + poorAhead.map(r => '<span class="chip2">' + (r.isToday ? 'Today' : dayLabel(r.date)) + ' &middot; ' + r.vis.hrs + ' h' + (r.vis.min != null ? ' &middot; to ' + Math.round(r.vis.min) + ' m' : '') + '</span>').join('') + '</div>'
-      : '<div class="tsub">No foggy ski days in the next two weeks.</div>') +
-    ((poorOdd || poorPast.length) ? '<div class="tsub" style="margin-top:6px">' +
-      (poorOdd ? poorOdd + (poorOdd === 1 ? ' single foggy hour' : ' single foggy hours') + ' in the table' : '') +
-      (poorOdd && poorPast.length ? ' &middot; ' : '') +
-      (poorPast.length ? 'fog last week: ' + poorPast.length + (poorPast.length === 1 ? ' day' : ' days') : '') + '</div>' : '') +
+    '<div class="tsub" style="margin:7px 0 0">7-day sun: ' + (sunPastKnown ? Math.round(sunPast) + ' h past &middot; ' : '') + Math.round(sunNext) + ' h ahead</div>' +
     '<div class="secthead">15 days</div>' +
     '<div style="overflow-x:auto"><table class="snowtab"><thead><tr><th>Day</th><th>&#10052;&#65039; Model</th><th>&#10052;&#65039; New</th><th>&#9728;&#65039; Sun</th><th>&#9729;&#65039; Fog</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
     '<details class="snowmore"><summary>What these numbers mean</summary><div>' +
       '<p><b>On the ground</b> is the nearest M&eacute;t&eacute;o-France snow station: natural depth, read about once a day, not a piste base, so grooming and snowmaking are not included. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0).</p>' +
       '<p><b>vs normal</b> compares the same-cell ERA5-Land reanalysis for the date with the ' + medNote + ' for the same dates' + (data.yearsMissing && data.yearsMissing.length ? ' (' + data.yearsMissing.join(', ') + ' unavailable)' : '') + '. The reanalysis and the median are the same dataset, so they are the like-for-like pair.</p>' +
       '<p><b>Model</b> is the ECMWF IFS forecast: one model for the whole run, so the base and the new snow line up day to day. New snow is summed noon to noon, the same window as the base readings, so a day&#39;s snowfall and its change in base cover the same hours; the base still falls on days with no snow as the snow settles and melts. It is not a resort measurement and excludes snowmaking. Its grid cell is about 9 km wide and sits at about ' + Math.round(data.gridElev) + ' m.</p>' +
-      '<p><b>Sunshine</b> counts time with bright direct sun, not total daylight. Past days come from the model&#39;s recent analysis, forecast days are modelled, and missing data shows as unavailable, never as zero.</p>' +
-      '<p><b>Fog</b> counts hours inside the ski day (08:00-16:00 local) and between sunrise and sunset where modelled visibility is under 1 km, at the grid cell (' + Math.round(data.gridElev) + ' m); a day without sunrise or sunset is left blank. Fog higher up can be worse or better than this, and the webcams show the actual view.</p>' +
+      '<p><b>Sunshine</b> counts time with bright direct sun, not total daylight: each bar in the three-day strip fills by the share of that hour with sun. Past days come from the model&#39;s recent analysis, forecast days are modelled, and missing data shows as unavailable, never as zero.</p>' +
+      '<p><b>Fog and haze</b> count daylight hours only, sunrise to sunset, where modelled visibility at the grid cell (' + Math.round(data.gridElev) + ' m) is under 1 km (fog) or under 2 km (haze); a day without sunrise or sunset is left blank. The white line in the strip is the current hour. Fog higher up can be worse or better than this, and the webcams show the actual view.</p>' +
       (links.report ? '<p>The resort&#39;s own figures give depths for the centre and for altitude: <a href="' + links.report + '" target="_blank" rel="noopener">' + escapeHtml(links.reportLabel) + '</a>.</p>' : '') +
       '</div></details>' +
     '</section>';
@@ -2408,7 +2474,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "27 Dec 2026, 19:55 GMT";
+const APP_BUILD = "27 Dec 2026, 21:05 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
