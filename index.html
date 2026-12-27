@@ -457,7 +457,7 @@
     .sidebar { height: auto; position: static; }
     .grid { grid-template-columns: 1fr; }
     .hero-temp { font-size: 3rem; }
-    .snowtab { font-size: 0.75rem; }
+    .snowtab { font-size: 0.75rem !important; }
     .snowtab th, .snowtab td { padding: 2px 3px; white-space: nowrap; }
     .snowtab th:first-child, .snowtab td:first-child { white-space: normal; }
   }
@@ -2170,7 +2170,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "27 Dec 2026, 10:15 GMT";
+const APP_BUILD = "27 Dec 2026, 10:16 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
