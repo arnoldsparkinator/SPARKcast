@@ -1364,6 +1364,24 @@ function renderMain() {
 
 /* ============================ Snow tab ============================ */
 const SNOW_YEARS = 10;
+// One model for the whole snow series. Open-Meteo's blended "best match" hands
+// over from ICON to ECMWF partway through the run, and the two carry different
+// snow states, so the depth series jumped by 50 cm on a day with no snowfall.
+const SNOW_MODEL = "ecmwf_ifs025";
+// Snowfall summed from noon to noon, the same window as the noon depth readings,
+// so a day's new snow and its change in base cover the same hours.
+function noonToNoon(times, vals) {
+  const out = {};
+  let acc = 0, have = false, seen = false;
+  for (let i = 0; i < times.length; i++) {
+    if (vals[i] != null) { acc += vals[i]; have = true; }
+    if (times[i].slice(11, 13) === "12") {
+      if (seen) out[times[i].slice(0, 10)] = have ? Math.round(acc * 10) / 10 : null;
+      seen = true; acc = 0; have = false;
+    }
+  }
+  return out;
+}
 const snowCache = {};      // key -> { at, rows, elev, gridElev, years } | { error }
 const snowElev = {};       // locId -> chosen elevation in m (0 = location default)
 let snowFetching = null;
@@ -1398,19 +1416,30 @@ async function loadSnow(loc) {
   f.searchParams.set("latitude", loc.latitude);
   f.searchParams.set("longitude", loc.longitude);
   if (elev) f.searchParams.set("elevation", elev);
-  f.searchParams.set("hourly", "snow_depth,visibility");
-  f.searchParams.set("daily", "snowfall_sum,sunshine_duration,sunrise,sunset");
+  f.searchParams.set("hourly", "visibility");
+  f.searchParams.set("daily", "sunshine_duration,sunrise,sunset");
   f.searchParams.set("past_days", "7");
   f.searchParams.set("forecast_days", "15");
   f.searchParams.set("timezone", "auto");
   const res = await fetch(f.toString());
   if (!res.ok) throw new Error("Snow forecast request failed (" + res.status + ")");
   const fc = await res.json();
-  const depth = dailyNoon(fc.hourly.time, fc.hourly.snow_depth);
-  const fall = {};
+  const sf = new URL(FORECAST_URL);
+  sf.searchParams.set("latitude", loc.latitude);
+  sf.searchParams.set("longitude", loc.longitude);
+  if (elev) sf.searchParams.set("elevation", elev);
+  sf.searchParams.set("models", SNOW_MODEL);
+  sf.searchParams.set("hourly", "snow_depth,snowfall");
+  sf.searchParams.set("past_days", "7");
+  sf.searchParams.set("forecast_days", "15");
+  sf.searchParams.set("timezone", "auto");
+  const sres = await fetch(sf.toString());
+  if (!sres.ok) throw new Error("Snow forecast request failed (" + sres.status + ")");
+  const snowFc = await sres.json();
+  const depth = dailyNoon(snowFc.hourly.time, snowFc.hourly.snow_depth);
+  const fall = noonToNoon(snowFc.hourly.time, snowFc.hourly.snowfall);
   const sun = {};
   fc.daily.time.forEach((t, i) => {
-    fall[t] = fc.daily.snowfall_sum[i];
     const s = fc.daily.sunshine_duration ? fc.daily.sunshine_duration[i] : null;
     sun[t] = s == null || !isFinite(s) ? null : s / 3600;
   });
@@ -1743,7 +1772,7 @@ function snowHTML(data, loc) {
     '<details class="snowmore"><summary>What these numbers mean</summary><div>' +
       '<p><b>On the ground</b> is the nearest M&eacute;t&eacute;o-France snow station: natural depth, read about once a day, not a piste base, so grooming and snowmaking are not included. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0).</p>' +
       '<p><b>vs normal</b> compares the same-cell ERA5-Land reanalysis for the date with the ' + medNote + ' for the same dates' + (data.yearsMissing && data.yearsMissing.length ? ' (' + data.yearsMissing.join(', ') + ' unavailable)' : '') + '. The reanalysis and the median are the same dataset, so they are the like-for-like pair.</p>' +
-      '<p><b>Model</b> is the forecast model depth from today on, not a resort measurement and excluding snowmaking. Its grid cell is about 9 km wide and sits at about ' + Math.round(data.gridElev) + ' m, the resort-centre altitude, so it reads well below the pistes above that and is not comparable with the median.</p>' +
+      '<p><b>Model</b> is the ECMWF IFS forecast: one model for the whole run, so the base and the new snow line up day to day. New snow is summed noon to noon, the same window as the base readings, so a day&#39;s snowfall and its change in base cover the same hours; the base still falls on days with no snow as the snow settles and melts. It is not a resort measurement and excludes snowmaking. Its grid cell is about 9 km wide and sits at about ' + Math.round(data.gridElev) + ' m.</p>' +
       '<p><b>Sunshine</b> counts time with bright direct sun, not total daylight. Past days come from the model&#39;s recent analysis, forecast days are modelled, and missing data shows as unavailable, never as zero.</p>' +
       '<p><b>Fog</b> counts hours inside the ski day (08:00-16:00 local) and between sunrise and sunset where modelled visibility is under 1 km, at the grid cell (' + Math.round(data.gridElev) + ' m); a day without sunrise or sunset is left blank. Fog higher up can be worse or better than this, and the webcams show the actual view.</p>' +
       (links.report ? '<p>The resort&#39;s own figures give depths for the centre and for altitude: <a href="' + links.report + '" target="_blank" rel="noopener">' + escapeHtml(links.reportLabel) + '</a>.</p>' : '') +
@@ -2379,7 +2408,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "27 Dec 2026, 19:47 GMT";
+const APP_BUILD = "27 Dec 2026, 19:55 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
