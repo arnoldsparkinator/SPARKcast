@@ -1344,14 +1344,21 @@ function dailyNoon(times, vals) {
   return out;
 }
 
+function archiveYear(url, tries) {
+  return fetch(url).then(r => r.ok ? r.json() : null).then(j => {
+    if (j && j.hourly && j.hourly.time && j.hourly.time.length) return j;
+    return tries > 0 ? archiveYear(url, tries - 1) : null;
+  }).catch(() => tries > 0 ? archiveYear(url, tries - 1) : null);
+}
+
 async function loadSnow(loc) {
   const elev = snowElev[loc.id] || 0;
   const f = new URL(FORECAST_URL);
   f.searchParams.set("latitude", loc.latitude);
   f.searchParams.set("longitude", loc.longitude);
   if (elev) f.searchParams.set("elevation", elev);
-  f.searchParams.set("hourly", "snow_depth");
-  f.searchParams.set("daily", "snowfall_sum,sunshine_duration");
+  f.searchParams.set("hourly", "snow_depth,visibility");
+  f.searchParams.set("daily", "snowfall_sum,sunshine_duration,sunrise,sunset");
   f.searchParams.set("past_days", "7");
   f.searchParams.set("forecast_days", "15");
   f.searchParams.set("timezone", "auto");
@@ -1366,6 +1373,29 @@ async function loadSnow(loc) {
     const s = fc.daily.sunshine_duration ? fc.daily.sunshine_duration[i] : null;
     sun[t] = s == null || !isFinite(s) ? null : s / 3600;
   });
+  const dayMins = iso => parseInt(iso.slice(11, 13), 10) * 60 + parseInt(iso.slice(14, 16), 10);
+  const light = {};
+  if (fc.daily.sunrise && fc.daily.sunset) {
+    fc.daily.time.forEach((t, i) => {
+      const sr = fc.daily.sunrise[i], ss = fc.daily.sunset[i];
+      if (sr && ss) light[t] = { sr: dayMins(sr), ss: dayMins(ss) };
+    });
+  }
+  const vis = {};
+  if (fc.hourly.visibility) {
+    fc.hourly.time.forEach((t, i) => {
+      const v = fc.hourly.visibility[i];
+      const m = dayMins(t);
+      const d = t.slice(0, 10);
+      const dl = light[d];
+      if (v == null || !dl) return;
+      if (m < 480 || m > 960) return;
+      if (m < dl.sr || m >= dl.ss) return;
+      const e = vis[d] || (vis[d] = { hrs: 0, min: null, at: null, sr: dl.sr, ss: dl.ss });
+      if (v < 1000) e.hrs++;
+      if (e.min == null || v < e.min) { e.min = v; e.at = t.slice(11, 16); }
+    });
+  }
   const days = Object.keys(depth).sort();
   if (!days.length) throw new Error("No snow depth data for this location");
   const first = days[0], last = days[days.length - 1];
@@ -1374,6 +1404,7 @@ async function loadSnow(loc) {
   // Same calendar window in each of the previous SNOW_YEARS years (ERA5-Land reanalysis).
   const thisYear = parseInt(todayStr.slice(0, 4), 10);
   const reqs = [];
+  const yearOf = [];
   for (let k = 1; k <= SNOW_YEARS; k++) {
     const y = thisYear - k;
     const s = (y + parseInt(first.slice(0, 4), 10) - thisYear) + first.slice(4);
@@ -1385,28 +1416,56 @@ async function loadSnow(loc) {
     u.searchParams.set("end_date", e);
     u.searchParams.set("hourly", "snow_depth");
     u.searchParams.set("timezone", "auto");
-    reqs.push(fetch(u.toString()).then(r => r.ok ? r.json() : null).catch(() => null));
+    yearOf.push(y);
+    reqs.push(archiveYear(u.toString(), 2));
   }
   const arch = await Promise.all(reqs);
   const hist = {};   // "MM-DD" -> [cm,...]
   let years = 0;
-  arch.forEach(a => {
-    if (!a || !a.hourly) return;
-    const d = dailyNoon(a.hourly.time, a.hourly.snow_depth);
+  const yearsMissing = [];
+  arch.forEach((a, i) => {
+    const d = a && a.hourly ? dailyNoon(a.hourly.time, a.hourly.snow_depth) : {};
     const keys = Object.keys(d);
-    if (!keys.length) return;
+    if (!keys.length) { yearsMissing.push(yearOf[i]); return; }
     years++;
     keys.forEach(t => { const k = t.slice(5); (hist[k] = hist[k] || []).push(d[t]); });
   });
+  // Same reanalysis, this season: the like-for-like depth to compare with the median.
+  let recent = {};
+  try {
+    const u = new URL(ARCHIVE_URL);
+    u.searchParams.set("latitude", loc.latitude);
+    u.searchParams.set("longitude", loc.longitude);
+    u.searchParams.set("start_date", first);
+    u.searchParams.set("end_date", todayStr);
+    u.searchParams.set("hourly", "snow_depth");
+    u.searchParams.set("timezone", "auto");
+    const r = await fetch(u.toString());
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.hourly) recent = dailyNoon(j.hourly.time, j.hourly.snow_depth);
+    }
+  } catch (e) { recent = {}; }
   const rows = days.map(t => {
     const h = hist[t.slice(5)] || [];
     return {
-      date: t, depth: depth[t], fall: fall[t] == null ? null : fall[t], sun: sun[t] == null ? null : sun[t],
+      date: t, depth: depth[t], fall: fall[t] == null ? null : fall[t], sun: sun[t] == null ? null : sun[t], vis: vis[t] || null,
       med: quantile(h, 0.5), lo: quantile(h, 0.25), hi: quantile(h, 0.75),
       isPast: t < todayStr, isToday: t === todayStr,
     };
   });
-  return { at: Date.now(), rows, years, gridElev: fc.elevation, todayStr };
+  return { at: Date.now(), rows, years, yearsMissing, gridElev: fc.elevation, todayStr, recent };
+}
+
+function resortLinks(name) {
+  const n = String(name || "");
+  if (/m[\u00e9e]ribel|mottaret|thorens|courchevel|menuires|3 vall/i.test(n)) {
+    return { report: "https://www.les3vallees.com/en/live/weather/meribel", reportLabel: "M\u00e9ribel resort report", cams: "https://www.les3vallees.com/en/live/webcams", camsLabel: "Webcams" };
+  }
+  if (/coches|plagne|champagny|montchavin|arc 1|arc 2/i.test(n)) {
+    return { report: "https://www.la-plagne.com/decouvrir-la-plagne/domaine-skiable", reportLabel: "La Plagne ski area", cams: "https://www.la-plagne.com/decouvrir-la-plagne/domaine-skiable/webcams", camsLabel: "Webcams" };
+  }
+  return { report: "", reportLabel: "", cams: "", camsLabel: "" };
 }
 
 function snowVerdict(ratio, diff) {
@@ -1424,12 +1483,14 @@ function dayLabel(t) {
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
 }
 
-function snowChartSVG(rows, dots) {
+function snowChartSVG(rows, dots, rea) {
   const W = 640, H = 240, L = 40, R = 10, T = 12, B = 34;
   const n = rows.length;
   let max = 10;
   rows.forEach(r => { max = Math.max(max, r.depth || 0, r.hi || 0); });
+  if (rea) rows.forEach(r => { if (rea[r.date] != null) max = Math.max(max, rea[r.date]); });
   (dots || []).forEach(d => { max = Math.max(max, d.cm || 0); });
+  const ti = rows.findIndex(r => r.isToday);
   max = Math.ceil(max / 20) * 20;
   const x = i => L + (W - L - R) * (n === 1 ? 0.5 : i / (n - 1));
   const y = v => T + (H - T - B) * (1 - v / max);
@@ -1446,8 +1507,12 @@ function snowChartSVG(rows, dots) {
   }
   const med = rows.map((r, i) => r.med != null ? x(i) + "," + y(r.med) : null).filter(Boolean);
   if (med.length > 1) g += '<polyline points="' + med.join(" ") + '" fill="none" stroke="#9fb0cc" stroke-width="2" stroke-dasharray="5 4"/>';
-  const cur = rows.map((r, i) => r.depth != null ? x(i) + "," + y(r.depth) : null).filter(Boolean);
-  g += '<polyline points="' + cur.join(" ") + '" fill="none" stroke="#7ec8ff" stroke-width="3"/>';
+  if (rea) {
+    const rp = rows.map((r, i) => (ti < 0 || i <= ti) && rea[r.date] != null ? x(i) + "," + y(rea[r.date]) : null).filter(Boolean);
+    if (rp.length > 1) g += '<polyline points="' + rp.join(" ") + '" fill="none" stroke="#eaf2ff" stroke-width="3"/>';
+  }
+  const cur = rows.map((r, i) => r.depth != null && (ti < 0 || i >= ti) ? x(i) + "," + y(r.depth) : null).filter(Boolean);
+  if (cur.length > 1) g += '<polyline points="' + cur.join(" ") + '" fill="none" stroke="#7ec8ff" stroke-width="3" stroke-dasharray="7 4"/>';
   rows.forEach((r, i) => {
     if (r.isToday) g += '<line x1="' + x(i) + '" x2="' + x(i) + '" y1="' + T + '" y2="' + (H - B) + '" stroke="#ffb454" stroke-width="1.5"/>' +
       '<text x="' + x(i) + '" y="' + (H - B + 28) + '" fill="#ffb454" font-size="11" text-anchor="middle">today</text>';
@@ -1498,9 +1563,11 @@ function sunChartSVG(rows) {
 }
 
 let snowRowsNow = null;
+let snowReaNow = null;
 function snowHTML(data, loc) {
   const rows = data.rows;
   snowRowsNow = rows;
+  snowReaNow = data.recent || {};
   const today = rows.filter(r => r.isToday)[0] || rows[rows.length - 1];
   const ratio = today.med ? today.depth / today.med : null;
   const diff = today.med != null ? today.depth - today.med : null;
@@ -1515,32 +1582,50 @@ function snowHTML(data, loc) {
   const elev = snowElev[loc.id] || 0;
   const opts = [0, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 3000].map(v =>
     '<option value="' + v + '"' + (v === elev ? " selected" : "") + '>' + (v ? v + " m" : "Location default (" + Math.round(data.gridElev) + " m)") + '</option>').join("");
-  const verdict = snowVerdict(ratio, diff);
+  const reaKeys = Object.keys(data.recent || {}).filter(k => k <= today.date && data.recent[k] != null).sort();
+  const reaDate = reaKeys.length ? reaKeys[reaKeys.length - 1] : null;
+  const reaToday = reaDate ? data.recent[reaDate] : null;
+  const reaRatio = reaToday != null && today.med ? reaToday / today.med : null;
+  const reaDiff = reaToday != null && today.med != null ? reaToday - today.med : null;
+  const verdict = snowVerdict(reaRatio, reaDiff);
+  const links = resortLinks(loc.name);
+  const poorAhead = rows.filter(r => !r.isPast && r.vis && r.vis.hrs >= 2).slice(0, 5);
+  const poorOdd = rows.filter(r => !r.isPast && r.vis && r.vis.hrs === 1).length;
+  const poorPast = rows.filter(r => r.isPast && r.vis && r.vis.hrs >= 2);
+  const medYears = data.years < SNOW_YEARS
+    ? ' &middot; median from ' + data.years + ' of ' + SNOW_YEARS + ' years (' + ((data.yearsMissing || []).join(', ') || 'none') + ' unavailable)'
+    : ' &middot; median of ' + data.years + ' years';
   const trs = rows.map(r => {
-    const d = r.med != null ? r.depth - r.med : null;
-    return '<tr' + (r.isToday ? ' style="color:#ffb454"' : "") + '><td>' + dayLabel(r.date) + (r.isToday ? " (today)" : "") + '</td><td>' + cmTxt(r.depth) + '</td><td>' + cmTxt(r.med) + '</td><td>' +
-      (d == null ? "n/a" : (d >= 0 ? "+" : "") + Math.round(d)) + '</td><td>' + (r.fall == null ? "" : (r.fall >= 0.5 ? r.fall.toFixed(0) + " cm" : "")) + '</td><td>' + (r.sun == null ? "" : sunTxt(r.sun)) + '</td></tr>';
+    return '<tr' + (r.isToday ? ' style="color:#ffb454"' : "") + '><td>' + dayLabel(r.date) + (r.isToday ? " (today)" : "") + '</td><td>' + cmTxt(r.depth) + '</td><td>' + (r.fall == null ? "" : (r.fall >= 0.5 ? r.fall.toFixed(0) + " cm" : "")) + '</td><td>' + (r.sun == null ? "" : sunTxt(r.sun)) + '</td><td>' + (r.vis == null ? "" : r.vis.hrs ? r.vis.hrs + ' h' : '0 h') + '</td></tr>';
   }).join("");
   return '<section class="card">' +
     '<h2 style="margin:0 0 6px">Snow base: ' + escapeHtml(loc.name) + '</h2>' +
-    '<div style="display:inline-block;margin:0 0 8px;padding:3px 9px;border-radius:999px;background:rgba(255,209,102,0.15);color:#ffd166;font-size:0.78rem">Modelled depth, excludes snowmaking &middot; <a href="https://www.les3vallees.com/en/live/weather/meribel" target="_blank" rel="noopener" style="color:#ffd166">M&eacute;ribel resort report</a></div>' +
+    '<div style="display:inline-block;margin:0 0 8px;padding:3px 9px;border-radius:999px;background:rgba(255,209,102,0.15);color:#ffd166;font-size:0.78rem">Modelled depth, excludes snowmaking' + (links.report ? ' &middot; <a href="' + links.report + '" target="_blank" rel="noopener" style="color:#ffd166">' + escapeHtml(links.reportLabel) + '</a>' : '') + (links.cams ? ' &middot; <a href="' + links.cams + '" target="_blank" rel="noopener" style="color:#ffd166">' + escapeHtml(links.camsLabel) + '</a>' : '') + '</div>' +
     '<div id="snowObs"></div>' +
     '<div style="color:var(--muted);font-size:0.85rem;margin-bottom:10px">Elevation: <select id="snowElevPick" style="background:rgba(255,255,255,0.1);color:var(--text);border:1px solid var(--stroke);border-radius:8px;padding:4px 6px">' + opts + '</select></div>' +
-    '<div id="snowModel"><div style="font-size:0.78rem;color:#ffd166;text-transform:uppercase;letter-spacing:0.04em">Modelled, no snowmaking</div><div id="snowModelNum" style="font-size:2.2rem;font-weight:700">' + cmTxt(today.depth) + '</div></div>' +
-    '<div style="margin:4px 0 12px">Normal for ' + dayLabel(today.date) + ': <b>' + cmTxt(today.med) + '</b>' +
-      (verdict ? ' &middot; <b>' + verdict + '</b>' + (ratio != null ? ' (' + Math.round(ratio * 100) + '% of normal)' : "") : "") + '</div>' +
-    '<div style="margin-bottom:12px">New snow forecast: <b>' + Math.round(next7) + ' cm</b> in the next 7 days, <b>' + Math.round(all) + ' cm</b> by ' + dayLabel(end.date) + '. Forecast base on ' + dayLabel(end.date) + ': <b>' + cmTxt(end.depth) + '</b> (normal ' + cmTxt(end.med) + ').</div>' +
+    '<div id="snowModel"><div style="font-size:0.78rem;color:#ffd166;text-transform:uppercase;letter-spacing:0.04em">Modelled, no snowmaking &middot; cell ' + Math.round(data.gridElev) + ' m</div><div id="snowModelNum" style="font-size:2.2rem;font-weight:700">' + cmTxt(today.depth) + '</div></div>' +
+    '<div style="margin:4px 0 12px">' + (today.med == null
+      ? 'No 10-year median for ' + dayLabel(today.date) + ': only ' + data.years + ' of ' + SNOW_YEARS + ' years came back.'
+      : reaToday != null
+        ? 'Same-cell reanalysis (ERA5-Land): <b>' + cmTxt(reaToday) + '</b> on ' + dayLabel(reaDate) + ' &middot; <b>' + verdict + '</b> (' + Math.round(reaRatio * 100) + '% of the ' + cmTxt(today.med) + ' median for ' + dayLabel(today.date) + ')' + medYears
+        : 'The median for ' + dayLabel(today.date) + ' is ' + cmTxt(today.med) + medYears + '; the reanalysis for today is not published yet.') + '</div>' +
+    '<div style="margin-bottom:12px">New snow forecast: <b>' + Math.round(next7) + ' cm</b> in the next 7 days, <b>' + Math.round(all) + ' cm</b> by ' + dayLabel(end.date) + '. Forecast base on ' + dayLabel(end.date) + ': <b>' + cmTxt(end.depth) + '</b> (ERA5-Land median ' + cmTxt(end.med) + ').</div>' +
     '<div style="margin-bottom:12px">Sunshine: <b>' + sunTxt(today.sun) + '</b> today' +
       (sunPastKnown ? ', <b>' + Math.round(sunPast) + ' h</b> over the last ' + past7.length + ' days' : '') +
       ', <b>' + Math.round(sunNext) + ' h</b> forecast in the next 7 days.</div>' +
-    '<div id="snowChart">' + snowChartSVG(rows, []) + '</div>' +
+    '<div style="margin-bottom:12px">' + (poorAhead.length
+      ? '<b>Poor-visibility days (modelled, ski-day daylight):</b> ' + poorAhead.map(r => (r.isToday ? 'today' : dayLabel(r.date)) + ' <b>' + r.vis.hrs + ' h</b> under 1 km' + (r.vis.min != null ? ' (lowest ' + Math.round(r.vis.min) + ' m at ' + r.vis.at + ')' : '')).join(' &middot; ')
+      : 'No day from today on with several hours under 1 km of modelled visibility in ski-day daylight.') +
+      (poorOdd ? ' <span style="color:var(--muted)">Single poor hour on ' + poorOdd + (poorOdd === 1 ? ' day' : ' days') + ', in the table.</span>' : '') +
+      (poorPast.length ? ' <span style="color:var(--muted)">Past week: ' + poorPast.length + (poorPast.length === 1 ? ' day' : ' days') + ' with poor spells.</span>' : '') + '</div>' +
+    '<div id="snowChart">' + snowChartSVG(rows, [], data.recent) + '</div>' +
     '<div id="snowDotLegend" style="color:var(--muted);font-size:0.78rem;margin:6px 0 0"></div>' +
-    '<div style="color:var(--muted);font-size:0.78rem;margin:6px 0 12px"><span style="color:#7ec8ff">&#9632;</span> modelled snow base, no snowmaking (past week and forecast) &nbsp; <span style="color:#9fb0cc">- - -</span> normal (median of last ' + data.years + ' years) &nbsp; <span style="color:#9fb0cc">&#9617;</span> typical range (middle half of years)</div>' +
+    '<div style="color:var(--muted);font-size:0.78rem;margin:6px 0 12px"><span style="color:#eaf2ff">&#9644;</span> reanalysis depth, past week (ERA5-Land) &nbsp; <span style="color:#7ec8ff">- - -</span> forecast model depth (cell ' + Math.round(data.gridElev) + ' m) &nbsp; <span style="color:#9fb0cc">- - -</span> normal (ERA5-Land median of ' + data.years + ' years) &nbsp; <span style="color:#9fb0cc">&#9617;</span> typical range (middle half of years)</div>' +
     '<h3 style="margin:14px 0 4px;font-size:1rem">Sunshine hours</h3>' +
     '<div>' + sunChartSVG(rows) + '</div>' +
     '<div style="color:var(--muted);font-size:0.78rem;margin:6px 0 12px"><span style="color:#c8a44a">&#9632;</span> past days &nbsp; <span style="color:#ffb454">&#9632;</span> today &nbsp; <span style="color:#ffd166">&#9632;</span> forecast &nbsp;&middot; bright sunshine a day, hours on the left</div>' +
-    '<div style="overflow-x:auto"><table class="snowtab" style="width:100%;border-collapse:collapse;font-size:0.85rem"><thead><tr style="text-align:left;color:var(--muted)"><th>Day</th><th>Base</th><th>Normal</th><th>vs normal</th><th>Snow</th><th>Sunshine</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
-    '<div style="color:var(--muted);font-size:0.75rem;margin-top:12px">Snow base is modelled depth at midday, not a resort measurement, and it excludes snowmaking, so resorts with big snowmaking networks (Mottaret, for example) can have far more snow on the piste than shown here. Normal comes from ERA5-Land reanalysis for the same dates in each of the last ' + data.years + ' years, a different dataset from the forecast, so treat the comparison as a guide. Resort-reported depths on piste can differ a lot: see the <a href="https://www.les3vallees.com/en/live/weather/meribel" target="_blank" rel="noopener">official M&eacute;ribel snow report</a>. Pick the elevation you will ski at; the model grid cell is about 9 km wide. Sunshine counts time with bright direct sun, not total daylight: past days come from the model&#39;s recent analysis rather than a resort measurement, forecast days are modelled, and missing data shows as unavailable, never as zero.</div>' +
+    '<div style="overflow-x:auto"><table class="snowtab" style="width:100%;border-collapse:collapse;font-size:0.85rem"><thead><tr style="text-align:left;color:var(--muted)"><th>Day</th><th>Base</th><th>Snow</th><th>Sunshine</th><th>Vis &lt;1 km</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
+    '<div style="color:var(--muted);font-size:0.75rem;margin-top:12px">The white line is ERA5-Land reanalysis depth for the past week, the same dataset as the median, so those two are the like-for-like pair. The dashed blue line is the forecast model&#39;s depth from today on, not a resort measurement and excluding snowmaking; its cell here sits at about ' + Math.round(data.gridElev) + ' m, the resort-centre altitude, so it reads well below the pistes above that and is not comparable with the median. The median is the same dates in each of the last ' + data.years + ' years of ERA5-Land reanalysis' + (data.yearsMissing && data.yearsMissing.length ? ', with ' + data.yearsMissing.join(', ') + ' missing' : '') + '; it is the reanalysis, not the model, that the percentage compares with it. ' + (links.report ? 'The resort&#39;s own figures give depths for the centre and for altitude: <a href="' + links.report + '" target="_blank" rel="noopener">' + escapeHtml(links.reportLabel) + '</a>.' : 'Check the resort&#39;s own report for depths on the piste.') + ' Pick the elevation you will ski at; the model grid cell is about 9 km wide. Sunshine counts time with bright direct sun, not total daylight: past days come from the model&#39;s recent analysis rather than a resort measurement, forecast days are modelled, and missing data shows as unavailable, never as zero. Poor visibility counts hours inside the ski day (08:00-16:00 local) that are also between sunrise and sunset, where the model&#39;s surface visibility is under 1 km; a day without sunrise/sunset from the model is left blank rather than counted, at its grid cell (' + Math.round(data.gridElev) + ' m here), so fog higher up the mountain can be worse or better than this; the webcams show the actual view.</div>' +
     '</section>';
 }
 function snowErrorHTML(msg) {
@@ -1616,7 +1701,7 @@ async function fillSnowObs(loc) {
     }).join("");
     cur.innerHTML = '<div style="margin:0 0 12px;padding:10px 12px;border-radius:12px;border:1px solid rgba(126,200,255,0.4);background:rgba(126,200,255,0.08)">' +
       '<div style="font-size:0.78rem;color:#7ec8ff;text-transform:uppercase;letter-spacing:0.04em">Measured on the ground</div>' + rows +
-      '<div style="color:var(--muted);font-size:0.75rem;margin-top:8px">Natural snow depth at the nearest M\u00e9t\u00e9o-France snow station, read about once a day. It is not a piste base and may not include grooming or snowmaking on the slopes. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0). Resort piste reports: <a href="https://www.meribel.net/informations-pratiques/ouverture-plan-pistes-3-vallees/" target="_blank" rel="noopener">M&eacute;ribel</a>.</div></div>';
+      '<div style="color:var(--muted);font-size:0.75rem;margin-top:8px">Natural snow depth at the nearest M\u00e9t\u00e9o-France snow station, read about once a day. It is not a piste base and may not include grooming or snowmaking on the slopes. Source: <a href="https://www.data.gouv.fr/datasets/archive-reseau-nivo-meteorologique" target="_blank" rel="noopener">M&eacute;t&eacute;o-France open data</a> (Licence Ouverte 2.0). Resort piste report: ' + (resortLinks(loc.name).report ? '<a href="' + resortLinks(loc.name).report + '" target="_blank" rel="noopener">' + escapeHtml(resortLinks(loc.name).reportLabel) + '</a>.' : 'see the resort website.') + '</div></div>';
     // shrink the modelled figure now that a measured one is the headline
     const mn = document.getElementById("snowModelNum");
     if (mn) { mn.style.fontSize = "1.3rem"; mn.style.color = "#ffd166"; }
@@ -1632,7 +1717,7 @@ async function fillSnowObs(loc) {
         });
       });
       const ch = document.getElementById("snowChart");
-      if (ch) ch.innerHTML = snowChartSVG(snowRowsNow, dots);
+      if (ch) ch.innerHTML = snowChartSVG(snowRowsNow, dots, snowReaNow);
       const lg = document.getElementById("snowDotLegend");
       if (lg) lg.innerHTML = near.map((p, k) => '<span style="color:' + cols[k] + '">&#9679;</span> measured, ' + escapeHtml(p.name) + ' (' + Math.round(p.alt) + ' m) &nbsp;').join("") + '<br>Dots are daily station readings in cm, with the date on the axis.';
     }
@@ -2170,7 +2255,7 @@ function wireSearch() {
   document.getElementById("precipBtn").addEventListener("click", () => setPrecip(state.precip === "mm" ? "in" : "mm"));
 }
 
-const APP_BUILD = "27 Dec 2026, 10:16 GMT";
+const APP_BUILD = "27 Dec 2026, 19:31 GMT";
 /* Reload when a newer version has been published (fixes stale home-screen copies). */
 let updateChecking = false;
 async function checkForUpdate() {
